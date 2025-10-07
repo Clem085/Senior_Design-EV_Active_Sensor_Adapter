@@ -69,7 +69,7 @@ void main(void)
         Display_Process();
         backlight_control();
 
-        ADC_Reading();
+        ADC_Reading(); // Reads from Port P1.2
     }
     //------------------------------------------------------------------------------
 }
