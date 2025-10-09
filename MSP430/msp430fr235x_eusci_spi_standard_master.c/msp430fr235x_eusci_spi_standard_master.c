@@ -1,8 +1,28 @@
-// MSP430FR2355 – UCB0 SPI 4-wire master + ADC free-run on P1.2(A2)
-// S1 (P4.1) -> toggle RED LED (P1.0), send "Hello World\n"
-// S2 (P2.3) -> toggle GREEN LED (P6.6), send latest ADC reading as ASCII "ADC=HHHH\n"
-// SPI pins: P1.1=UCB0CLK, P1.2=UCB0SIMO, P1.3=UCB0SOMI, CS=P2.4 (GPIO)
-// SPI mode: CPOL=1, CPHA=0 (Mode 2)
+// MSP430FR2355 – UCB0 SPI 4-wire master + ADC free-run on P1.7 (A7)
+//
+// Buttons / actions:
+//   • S1 = P4.1 (active-low): toggle RED LED (P1.0) and send "Hello World\n"
+//   • S2 = P2.3 (active-low): toggle GREEN LED (P6.6) and send latest ADC reading
+//                             as ASCII decimal with zero-padding: "ADC=dddd\n"
+//                             (dddd = 0000..4095)
+//
+// SPI (UCB0):
+//   • CLK  = P1.1 (UCB0CLK)
+//   • MOSI = P1.2 (UCB0SIMO)
+//   • MISO = P1.3 (UCB0SOMI)
+//   • CS   = P2.4 (GPIO; active-low, driven by software)
+//   • Mode 2 timing: CPOL=1 (idle high), CPHA=0 (sample on first falling edge)
+//
+// ADC:
+//   • Channel = A7 on P1.7
+//   • Mode    = repeat single-channel, free-running; ADC ISR copies ADCMEM0
+//               to 'adc_latest' continuously
+//   • Message builder emits zero-padded 4-digit decimal ("ADC=0060\n")
+//
+// Notes:
+//   • WaveForms SPI decoder settings to read frames: Active=Low, Sample=Falling.
+//   • The helper u16_to_hex4() remains for reference but is not used (we send
+//     decimal now).
 
 #include <msp430.h>
 #include <stdint.h>
@@ -52,12 +72,9 @@
 #define HELLO_LEN   12
 static uint8_t HelloMsg[HELLO_LEN] = "Hello World\n";
 
-// ADC reporting buffer: "ADC=HHHH\n" (9 bytes)
+// ADC reporting buffer: we now build "ADC=dddd\n" (9 bytes total)
 #define ADCMSG_LEN  9
 static uint8_t ADCMsg[ADCMSG_LEN] = "ADC=0000\n";
-// #define ADCMSG_MAX  12
-// static uint8_t ADCMsg[ADCMSG_MAX];   // build into this buffer
-
 
 typedef enum { IDLE_MODE, TX_REG_ADDRESS_MODE, RX_REG_ADDRESS_MODE,
                TX_DATA_MODE, RX_DATA_MODE, TIMEOUT_MODE } SPI_Mode;
@@ -73,7 +90,7 @@ static volatile uint8_t TransmitRegAddr;
 typedef enum { ACT_NONE=0, ACT_S1_HELLO, ACT_S2_SENDADC } action_t;
 static volatile action_t pending_action = ACT_NONE;
 
-/* Latest ADC sample (A2 on P1.2) updated in ADC ISR */
+/* Latest ADC sample (A7 on P1.7), updated in ADC ISR */
 static volatile uint16_t adc_latest = 0;
 
 // ---------- Helpers ----------
@@ -82,37 +99,32 @@ static void CopyArray(const uint8_t *s, uint8_t *d, uint8_t n){
     uint8_t i; for(i=0;i<n;i++) d[i]=s[i];
 }
 
-// writes "ADC=dddd\n" with zero-padded 4-digit decimal (dddd)
-// returns total length = 9
+// Build "ADC=dddd\n" with zero-padded 4-digit decimal; returns length (9)
 static uint8_t build_adc_msg_dec(uint16_t v, uint8_t *out)
 {
-    // prefix
     out[0]='A'; out[1]='D'; out[2]='C'; out[3]='=';
-
-    // zero-padded 4 digits
     out[4] = (uint8_t)('0' + ((v / 1000) % 10));
     out[5] = (uint8_t)('0' + ((v / 100)  % 10));
     out[6] = (uint8_t)('0' + ((v / 10)   % 10));
     out[7] = (uint8_t)('0' + ( v         % 10));
-
     out[8] = '\n';
     return 9;
 }
 
 static SPI_Mode SPI_Master_WriteReg(uint8_t reg_addr, uint8_t *buf, uint8_t len){
     MasterMode = TX_REG_ADDRESS_MODE;
-    TransmitRegAddr = reg_addr;
+    TransmitRegAddr = reg_addr;                // command/tag byte (e.g., 0xA5/0xB6)
     CopyArray(buf, (uint8_t*)TransmitBuffer, len);
     TXByteCtr = len; RXByteCtr = 0; TransmitIndex = 0; ReceiveIndex = 0;
 
-    SLAVE_CS_OUT &= ~SLAVE_CS_PIN;         // CS low
-    SendUCB0Data(TransmitRegAddr);
-    __bis_SR_register(CPUOFF | GIE);       // wait for ISR to finish
-    SLAVE_CS_OUT |= SLAVE_CS_PIN;          // CS high
+    SLAVE_CS_OUT &= ~SLAVE_CS_PIN;             // assert CS (active-low)
+    SendUCB0Data(TransmitRegAddr);             // send command/tag
+    __bis_SR_register(CPUOFF | GIE);           // wait for ISR to finish data phase
+    SLAVE_CS_OUT |= SLAVE_CS_PIN;              // deassert CS
     return MasterMode;
 }
 
-// Convert 16-bit to 4 hex ASCII chars, msb..lsb (nibble)
+// (Unused now; left as reference if you switch back to hex strings)
 static void u16_to_hex4(uint16_t v, uint8_t *dst4){
     uint8_t i, nib;
     for(i=0;i<4;i++){
@@ -127,7 +139,7 @@ static void initClock16MHz(void){
     __bis_SR_register(SCG0);
     CSCTL3 |= SELREF__REFOCLK;
     CSCTL0 = 0;
-    CSCTL1 = (CSCTL1 & ~DCORSEL_7) | DCORSEL_5;  // 16 MHz
+    CSCTL1 = (CSCTL1 & ~DCORSEL_7) | DCORSEL_5;  // DCO = 16 MHz
     CSCTL2 = FLLD_0 + 487;
     __delay_cycles(3);
     __bic_SR_register(SCG0);
@@ -136,11 +148,11 @@ static void initClock16MHz(void){
 
 static void initSPI(void){
     UCB0CTLW0 = UCSWRST;
-    // Mode 2: CPOL=1, CPHA=0; 8b, MSB, master, sync, SMCLK
+    // Mode 2: CPOL=1, CPHA=0; 8-bit, MSB-first, Master, synchronous, SMCLK
     UCB0CTLW0 |= UCCKPL | UCMSB | UCSYNC | UCMST | UCSSEL__SMCLK;
-    UCB0BRW = 0x20;                          // slow-ish SPI for easy capture
+    UCB0BRW = 0x20;                              // divide SMCLK for lower SPI bitrate
     UCB0CTLW0 &= ~UCSWRST;
-    UCB0IE |= UCRXIE;                         // RX ISR runs state machine
+    UCB0IE |= UCRXIE;                             // RX ISR advances state machine
 }
 
 static void initADC(void){
@@ -148,39 +160,38 @@ static void initADC(void){
     P1SEL1 |= BIT7;
     P1SEL0 |= BIT7;
 
-    // ADC12: repeat single-channel on A7, interrupt on MEM0
+    // Repeat single-channel on A7; interrupt on MEM0
     ADCCTL0 = 0;
-    ADCCTL0 |= ADCSHT_2 | ADCMSC | ADCON;     // 16 cycles S&H, multiple sample, ADC on
+    ADCCTL0 |= ADCSHT_2 | ADCMSC | ADCON;        // S&H 16 cycles, multiple sample, ON
     ADCCTL1 = 0;
-    ADCCTL1 |= ADCSHS_0 | ADCSHP | ADCDIV_0 | ADCSSEL_0 | ADCCONSEQ_2; // repeat single-channel
+    ADCCTL1 |= ADCSHS_0 | ADCSHP | ADCDIV_0 | ADCSSEL_0 | ADCCONSEQ_2;
     ADCCTL2 = 0;
-    ADCCTL2 |= ADCPDIV0 | ADCRES_2;           // 12-bit resolution
+    ADCCTL2 |= ADCPDIV0 | ADCRES_2;              // 12-bit result
     ADCMCTL0 = 0;
-    ADCMCTL0 |= ADCSREF_0 | ADCINCH_7;        // AVCC/AVSS, channel A7 (P1.7)
-    ADCIE    = ADCIE0;                         // MEM0 interrupt
-    ADCCTL0 |= ADCENC | ADCSC;                 // enable + start free-running
+    ADCMCTL0 |= ADCSREF_0 | ADCINCH_7;           // AVCC/AVSS, channel A7 (P1.7)
+    ADCIE    = ADCIE0;                            // enable MEM0 interrupt
+    ADCCTL0 |= ADCENC | ADCSC;                    // enable + start free-running
 }
 
-
 static void initGPIO(void){
-    PM5CTL0 &= ~LOCKLPM5;
+    PM5CTL0 &= ~LOCKLPM5;                         // unlock I/O (FRAM devices)
 
     // LEDs
     LED_RED_DIR |= LED_RED_PIN;  LED_RED_OUT &= ~LED_RED_PIN;
     LED_GRN_DIR |= LED_GRN_PIN;  LED_GRN_OUT &= ~LED_GRN_PIN;
 
-    // SPI pins (UCB0: P1.1 CLK, P1.2 SIMO, P1.3 SOMI)
+    // SPI pins (UCB0: CLK/MOSI/MISO on P1.1/P1.2/P1.3)
     P1SEL0 |= BIT1 | BIT2 | BIT3;
 
-    // CS / RST
-    SLAVE_CS_DIR |= SLAVE_CS_PIN;  SLAVE_CS_OUT |= SLAVE_CS_PIN;
+    // CS and (optional) slave reset as GPIO
+    SLAVE_CS_DIR |= SLAVE_CS_PIN;  SLAVE_CS_OUT |= SLAVE_CS_PIN; // CS idle high
     SLAVE_RST_DIR |= SLAVE_RST_PIN; SLAVE_RST_OUT |= SLAVE_RST_PIN;
 
-    // S1 = P4.1, pull-up, falling-edge IRQ
+    // S1 = P4.1: input, pull-up, falling-edge IRQ
     S1_DIR &= ~S1_PIN; S1_OUT |= S1_PIN; S1_REN |= S1_PIN;
     S1_IES |= S1_PIN;  S1_IFG &= ~S1_PIN; S1_IE |= S1_PIN;
 
-    // S2 = P2.3, pull-up, falling-edge IRQ
+    // S2 = P2.3: input, pull-up, falling-edge IRQ
     S2_DIR &= ~S2_PIN; S2_OUT |= S2_PIN; S2_REN |= S2_PIN;
     S2_IES |= S2_PIN;  S2_IFG &= ~S2_PIN; S2_IE |= S2_PIN;
 }
@@ -192,33 +203,33 @@ int main(void){
     initClock16MHz();
     initGPIO();
     initSPI();
-    initADC();   // start free-running conversions on A2 (P1.2)
+    initADC();   // start free-running conversions on A7 (P1.7)
 
-    // optional: reset pulse to any external SPI slave
+    // Optional: reset pulse to any external SPI slave
     SLAVE_RST_OUT &= ~SLAVE_RST_PIN; __delay_cycles(100000);
     SLAVE_RST_OUT |=  SLAVE_RST_PIN; __delay_cycles(100000);
 
     for(;;){
-        __bis_SR_register(LPM0_bits | GIE);        // sleep until any button
+        __bis_SR_register(LPM0_bits | GIE);       // sleep until any button
 
         if (pending_action == ACT_S1_HELLO){
             (void)SPI_Master_WriteReg(0xA5, (uint8_t*)HelloMsg, HELLO_LEN);
-            __delay_cycles(160000);                // ~10 ms debounce
-            while (!(S1_IN & S1_PIN)) { }          // wait release (active-low)
-            S1_IFG &= ~S1_PIN; S1_IE |= S1_PIN;    // re-enable S1
+            __delay_cycles(160000);               // ~10 ms debounce
+            while (!(S1_IN & S1_PIN)) { }         // wait until released (active-low)
+            S1_IFG &= ~S1_PIN; S1_IE |= S1_PIN;   // re-enable S1
         } else if (pending_action == ACT_S2_SENDADC){
             uint8_t msg_len = build_adc_msg_dec(adc_latest, ADCMsg);
             (void)SPI_Master_WriteReg(0xB6, (uint8_t*)ADCMsg, msg_len);
             __delay_cycles(160000);
             while (!(S2_IN & S2_PIN)) { }
-            S2_IFG &= ~S2_PIN; S2_IE |= S2_PIN;
+            S2_IFG &= ~S2_PIN; S2_IE |= S2_PIN;   // re-enable S2
         }
         pending_action = ACT_NONE;
     }
 }
 
 // ---------- ISRs ----------
-// UCB0 SPI ISR
+// UCB0 SPI ISR drives the TX state machine
 #if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
 #pragma vector=USCI_B0_VECTOR
 __interrupt
@@ -249,37 +260,37 @@ void USCI_B0_ISR(void){
     }
 }
 
-// S1: P4.1 — toggle RED LED and wake CPU
+// S1: P4.1 — toggle RED LED and wake CPU to send "Hello World\n"
 #if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
 #pragma vector=PORT4_VECTOR
 __interrupt
 #endif
 void PORT4_ISR(void){
     if (S1_IFG & S1_PIN){
-        LED_RED_OUT ^= LED_RED_PIN;     // red LED
-        S1_IE  &= ~S1_PIN;              // debounce: disable until handled
+        LED_RED_OUT ^= LED_RED_PIN;      // button feedback
+        S1_IE  &= ~S1_PIN;               // debounce: disable until handled
         S1_IFG &= ~S1_PIN;
         pending_action = ACT_S1_HELLO;
         __bic_SR_register_on_exit(LPM0_bits);
     }
 }
 
-// S2: P2.3 — toggle GREEN LED and wake CPU (send ADC)
+// S2: P2.3 — toggle GREEN LED and wake CPU to send "ADC=dddd\n"
 #if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
 #pragma vector=PORT2_VECTOR
 __interrupt
 #endif
 void PORT2_ISR(void){
     if (S2_IFG & S2_PIN){
-        LED_GRN_OUT ^= LED_GRN_PIN;     // green LED
-        S2_IE  &= ~S2_PIN;              // debounce
+        LED_GRN_OUT ^= LED_GRN_PIN;      // button feedback
+        S2_IE  &= ~S2_PIN;               // debounce: disable until handled
         S2_IFG &= ~S2_PIN;
         pending_action = ACT_S2_SENDADC;
         __bic_SR_register_on_exit(LPM0_bits);
     }
 }
 
-// ADC ISR – continuously updates adc_latest
+// ADC ISR – copies the latest A7 sample into adc_latest
 #if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
 #pragma vector=ADC_VECTOR
 __interrupt
@@ -287,8 +298,6 @@ __interrupt
 void ADC_ISR(void){
     uint16_t iv = ADCIV;                 // read/clear highest pending ADC IFG
     if (iv == ADCIV_ADCIFG) {            // MEM0 conversion complete
-        adc_latest = ADCMEM0;            // latest sample from A7
+        adc_latest = ADCMEM0;            // newest sample from A7
     }
 }
-
-
