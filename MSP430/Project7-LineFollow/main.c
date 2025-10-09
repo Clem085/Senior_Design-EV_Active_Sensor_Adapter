@@ -58,8 +58,8 @@ void main(void)
 
     enable_interrupts();
 
-    P1OUT &=  ~RED_LED;
-    P6OUT &=  ~GRN_LED;
+    P1OUT |=  RED_LED;
+    P6OUT |=  GRN_LED;
     backlight_status = ON;
 
     //------------------------------------------------------------------------------

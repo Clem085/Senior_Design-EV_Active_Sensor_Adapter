@@ -5,7 +5,7 @@ void half_sec_delay(void);
 
 // TIMERS
     // Timer A0
-#define TB0CCR0_INTERVAL (2500) // 8,000,000 / 2 / 8 / (1000 / 5msec)
+#define TB0CCR0_INTERVAL (31250) // 8,000,000 / 8 / 8 / (1000 / 250msec)
     // Others
 #define TB0CCR1_INTERVAL (25000) // 8,000,000 / 8 / 8 / (1000 / 200msec)
 #define TB0CCR2_INTERVAL (25000) // 8,000,000 / 8 / 8 / (1000 / 200msec)

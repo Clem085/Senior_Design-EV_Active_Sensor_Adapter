@@ -1,434 +1,294 @@
-//******************************************************************************
-//   MSP430FR235x Demo - eUSCI_B0, SPI 4-Wire Master multiple byte RX/TX
-//
-//   Description: SPI master communicates to SPI slave sending and receiving
-//   3 different messages of different length. SPI master will enter LPM0 mode
-//   while waiting for the messages to be sent/receiving using SPI interrupt.
-//   SPI Master will initially wait for a port interrupt in LPM0 mode before
-//   starting the SPI communication.
-//   ACLK = NA, MCLK = SMCLK = DCO 16MHz.
-//
-//
-//                   MSP430FR2355
-//                 -----------------
-//            /|\ |             P6.6|-> Comms LED
-//             |  |                 |
-//             ---|RST          P2.5|-> Slave Reset (GPIO)
-//                |                 |
-//                |             P1.2|-> Data Out (UCB0SIMO)
-//                |                 |
-//       Button ->|P4.1         P1.3|<- Data In (UCB0SOMI)
-//   Button LED <-|P5.4             |
-//                |             P1.1|-> Serial Clock Out (UCB0CLK)
-//                |                 |
-//                |             P2.4|-> Slave Chip Select (GPIO)
-//
-//   Xiaodong Li
-//   Texas Instruments Inc.
-//   May 2020
-//   Built with CCS V9.2
-//******************************************************************************
+// MSP430FR2355 – UCB0 SPI 4-wire master + ADC free-run on P1.2(A2)
+// S1 (P4.1) -> toggle RED LED (P1.0), send "Hello World\n"
+// S2 (P2.3) -> toggle GREEN LED (P6.6), send latest ADC reading as ASCII "ADC=HHHH\n"
+// SPI pins: P1.1=UCB0CLK, P1.2=UCB0SIMO, P1.3=UCB0SOMI, CS=P2.4 (GPIO)
+// SPI mode: CPOL=1, CPHA=0 (Mode 2)
 
 #include <msp430.h>
 #include <stdint.h>
 
-//******************************************************************************
-// Pin Config ******************************************************************
-//******************************************************************************
+// ---------- LEDs ----------
+#define LED_RED_DIR   P1DIR
+#define LED_RED_OUT   P1OUT
+#define LED_RED_PIN   BIT0
 
-#define SLAVE_CS_OUT    P2OUT
-#define SLAVE_CS_DIR    P2DIR
-#define SLAVE_CS_PIN    BIT4
+#define LED_GRN_DIR   P6DIR
+#define LED_GRN_OUT   P6OUT
+#define LED_GRN_PIN   BIT6
 
-#define SLAVE_RST_OUT   P2OUT
-#define SLAVE_RST_DIR   P2DIR
-#define SLAVE_RST_PIN   BIT5
+// ---------- SPI CS / RST ----------
+#define SLAVE_CS_DIR  P2DIR
+#define SLAVE_CS_OUT  P2OUT
+#define SLAVE_CS_PIN  BIT4
 
-#define BUTTON_DIR      P4DIR
-#define BUTTON_OUT      P4OUT
-#define BUTTON_REN      P4REN
-#define BUTTON_PIN      BIT1
-#define BUTTON_IES      P4IES
-#define BUTTON_IE       P4IE
-#define BUTTON_IFG      P4IFG
-#define BUTTON_VECTOR   PORT4_VECTOR
+#define SLAVE_RST_DIR P2DIR
+#define SLAVE_RST_OUT P2OUT
+#define SLAVE_RST_PIN BIT5
 
-#define BUTTON_LED_OUT  P5OUT
-#define BUTTON_LED_DIR  P5DIR
-#define BUTTON_LED_PIN  BIT4
+// ---------- Buttons ----------
+/* S1 = P4.1 (active-low) */
+#define S1_DIR   P4DIR
+#define S1_OUT   P4OUT
+#define S1_IN    P4IN
+#define S1_REN   P4REN
+#define S1_IES   P4IES
+#define S1_IE    P4IE
+#define S1_IFG   P4IFG
+#define S1_PIN   BIT1
 
-#define COMMS_LED_OUT   P6OUT
-#define COMMS_LED_DIR   P6DIR
-#define COMMS_LED_PIN   BIT6
+/* S2 = P2.3 (active-low) */
+#define S2_DIR   P2DIR
+#define S2_OUT   P2OUT
+#define S2_IN    P2IN
+#define S2_REN   P2REN
+#define S2_IES   P2IES
+#define S2_IE    P2IE
+#define S2_IFG   P2IFG
+#define S2_PIN   BIT3
 
-//******************************************************************************
-// Example Commands ************************************************************
-//******************************************************************************
+// ---------- App data ----------
+#define DUMMY 0xFF
 
-#define DUMMY   0xFF
+#define HELLO_LEN   12
+static uint8_t HelloMsg[HELLO_LEN] = "Hello World\n";
 
-/* CMD_TYPE_X_SLAVE are example commands the master sends to the slave.
- * The slave will send example SlaveTypeX buffers in response.
- *
- * CMD_TYPE_X_MASTER are example commands the master sends to the slave.
- * The slave will initialize itself to receive MasterTypeX example buffers.
- * */
-
-#define CMD_TYPE_0_SLAVE              0
-#define CMD_TYPE_1_SLAVE              1
-#define CMD_TYPE_2_SLAVE              2
-
-#define CMD_TYPE_0_MASTER              3
-#define CMD_TYPE_1_MASTER              4
-#define CMD_TYPE_2_MASTER              5
-
-#define TYPE_0_LENGTH              1
-#define TYPE_1_LENGTH              2
-#define TYPE_2_LENGTH              6
-
-#define MAX_BUFFER_SIZE     20
-
-/* MasterTypeX are example buffers initialized in the master, they will be
- * sent by the master to the slave.
- * SlaveTypeX are example buffers initialized in the slave, they will be
- * sent by the slave to the master.
- * */
-
-uint8_t MasterType0 [TYPE_0_LENGTH] = {0x11};
-uint8_t MasterType1 [TYPE_1_LENGTH] = {8, 9};
-uint8_t MasterType2 [TYPE_2_LENGTH] = {'F', '4' , '1' , '9', '2', 'B'};
-
-uint8_t SlaveType2 [TYPE_2_LENGTH] = {0};
-uint8_t SlaveType1 [TYPE_1_LENGTH] = {0};
-uint8_t SlaveType0 [TYPE_0_LENGTH] = {0};
+// ADC reporting buffer: "ADC=HHHH\n" (9 bytes)
+#define ADCMSG_LEN  9
+static uint8_t ADCMsg[ADCMSG_LEN] = "ADC=0000\n";
+// #define ADCMSG_MAX  12
+// static uint8_t ADCMsg[ADCMSG_MAX];   // build into this buffer
 
 
-//******************************************************************************
-// General SPI State Machine ***************************************************
-//******************************************************************************
+typedef enum { IDLE_MODE, TX_REG_ADDRESS_MODE, RX_REG_ADDRESS_MODE,
+               TX_DATA_MODE, RX_DATA_MODE, TIMEOUT_MODE } SPI_Mode;
+static volatile SPI_Mode MasterMode = IDLE_MODE;
 
-typedef enum SPI_ModeEnum{
-    IDLE_MODE,
-    TX_REG_ADDRESS_MODE,
-    RX_REG_ADDRESS_MODE,
-    TX_DATA_MODE,
-    RX_DATA_MODE,
-    TIMEOUT_MODE
-} SPI_Mode;
+#define MAX_BUFFER_SIZE 20
+static volatile uint8_t TransmitBuffer[MAX_BUFFER_SIZE];
+static volatile uint8_t ReceiveBuffer[MAX_BUFFER_SIZE];
+static volatile uint8_t TXByteCtr, RXByteCtr, TransmitIndex, ReceiveIndex;
+static volatile uint8_t TransmitRegAddr;
 
+/* Which action woke us? */
+typedef enum { ACT_NONE=0, ACT_S1_HELLO, ACT_S2_SENDADC } action_t;
+static volatile action_t pending_action = ACT_NONE;
 
-/* Used to track the state of the software state machine*/
-SPI_Mode MasterMode = IDLE_MODE;
+/* Latest ADC sample (A2 on P1.2) updated in ADC ISR */
+static volatile uint16_t adc_latest = 0;
 
-/* The Register Address/Command to use*/
-uint8_t TransmitRegAddr = 0;
-
-/* ReceiveBuffer: Buffer used to receive data in the ISR
- * RXByteCtr: Number of bytes left to receive
- * ReceiveIndex: The index of the next byte to be received in ReceiveBuffer
- * TransmitBuffer: Buffer used to transmit data in the ISR
- * TXByteCtr: Number of bytes left to transfer
- * TransmitIndex: The index of the next byte to be transmitted in TransmitBuffer
- * */
-uint8_t ReceiveBuffer[MAX_BUFFER_SIZE] = {0};
-uint8_t RXByteCtr = 0;
-uint8_t ReceiveIndex = 0;
-uint8_t TransmitBuffer[MAX_BUFFER_SIZE] = {0};
-uint8_t TXByteCtr = 0;
-uint8_t TransmitIndex = 0;
-
-/* SPI Write and Read Functions */
-
-/* For slave device, writes the data specified in *reg_data
- *
- * reg_addr: The register or command to send to the slave.
- *           Example: CMD_TYPE_0_MASTER
- * *reg_data: The buffer to write
- *           Example: MasterType0
- * count: The length of *reg_data
- *           Example: TYPE_0_LENGTH
- *  */
-SPI_Mode SPI_Master_WriteReg(uint8_t reg_addr, uint8_t *reg_data, uint8_t count);
-
-/* For slave device, read the data specified in slaves reg_addr.
- * The received data is available in ReceiveBuffer
- *
- * reg_addr: The register or command to send to the slave.
- *           Example: CMD_TYPE_0_SLAVE
- * count: The length of data to read
- *           Example: TYPE_0_LENGTH
- *  */
-SPI_Mode SPI_Master_ReadReg(uint8_t reg_addr, uint8_t count);
-void CopyArray(uint8_t *source, uint8_t *dest, uint8_t count);
-void SendUCB0Data(uint8_t val);
-
-void SendUCB0Data(uint8_t val)
-{
-    while (!(UCB0IFG & UCTXIFG));              // USCI_B0 TX buffer ready?
-    UCB0TXBUF = val;
+// ---------- Helpers ----------
+static inline void SendUCB0Data(uint8_t v){ while(!(UCB0IFG & UCTXIFG)); UCB0TXBUF = v; }
+static void CopyArray(const uint8_t *s, uint8_t *d, uint8_t n){
+    uint8_t i; for(i=0;i<n;i++) d[i]=s[i];
 }
 
-void CopyArray(uint8_t *source, uint8_t *dest, uint8_t count)
+// writes "ADC=dddd\n" with zero-padded 4-digit decimal (dddd)
+// returns total length = 9
+static uint8_t build_adc_msg_dec(uint16_t v, uint8_t *out)
 {
-    uint8_t copyIndex = 0;
-    for (copyIndex = 0; copyIndex < count; copyIndex++)
-    {
-        dest[copyIndex] = source[copyIndex];
+    // prefix
+    out[0]='A'; out[1]='D'; out[2]='C'; out[3]='=';
+
+    // zero-padded 4 digits
+    out[4] = (uint8_t)('0' + ((v / 1000) % 10));
+    out[5] = (uint8_t)('0' + ((v / 100)  % 10));
+    out[6] = (uint8_t)('0' + ((v / 10)   % 10));
+    out[7] = (uint8_t)('0' + ( v         % 10));
+
+    out[8] = '\n';
+    return 9;
+}
+
+static SPI_Mode SPI_Master_WriteReg(uint8_t reg_addr, uint8_t *buf, uint8_t len){
+    MasterMode = TX_REG_ADDRESS_MODE;
+    TransmitRegAddr = reg_addr;
+    CopyArray(buf, (uint8_t*)TransmitBuffer, len);
+    TXByteCtr = len; RXByteCtr = 0; TransmitIndex = 0; ReceiveIndex = 0;
+
+    SLAVE_CS_OUT &= ~SLAVE_CS_PIN;         // CS low
+    SendUCB0Data(TransmitRegAddr);
+    __bis_SR_register(CPUOFF | GIE);       // wait for ISR to finish
+    SLAVE_CS_OUT |= SLAVE_CS_PIN;          // CS high
+    return MasterMode;
+}
+
+// Convert 16-bit to 4 hex ASCII chars, msb..lsb (nibble)
+static void u16_to_hex4(uint16_t v, uint8_t *dst4){
+    uint8_t i, nib;
+    for(i=0;i<4;i++){
+        nib = (v >> (12 - 4*i)) & 0xF;
+        dst4[i] = (nib < 10) ? ('0' + nib) : ('A' + (nib - 10));
     }
 }
 
-
-SPI_Mode SPI_Master_WriteReg(uint8_t reg_addr, uint8_t *reg_data, uint8_t count)
-{
-    MasterMode = TX_REG_ADDRESS_MODE;
-    TransmitRegAddr = reg_addr;
-
-    //Copy register data to TransmitBuffer
-    CopyArray(reg_data, TransmitBuffer, count);
-
-    TXByteCtr = count;
-    RXByteCtr = 0;
-    ReceiveIndex = 0;
-    TransmitIndex = 0;
-
-    SLAVE_CS_OUT &= ~(SLAVE_CS_PIN);
-    SendUCB0Data(TransmitRegAddr);
-
-    __bis_SR_register(CPUOFF + GIE);              // Enter LPM0 w/ interrupts
-
-    SLAVE_CS_OUT |= SLAVE_CS_PIN;
-    return MasterMode;
+// ---------- Init ----------
+static void initClock16MHz(void){
+    FRCTL0 = FRCTLPW | NWAITS_1;
+    __bis_SR_register(SCG0);
+    CSCTL3 |= SELREF__REFOCLK;
+    CSCTL0 = 0;
+    CSCTL1 = (CSCTL1 & ~DCORSEL_7) | DCORSEL_5;  // 16 MHz
+    CSCTL2 = FLLD_0 + 487;
+    __delay_cycles(3);
+    __bic_SR_register(SCG0);
+    while (CSCTL7 & (FLLUNLOCK0 | FLLUNLOCK1));
 }
 
-SPI_Mode SPI_Master_ReadReg(uint8_t reg_addr, uint8_t count)
-{
-    MasterMode = TX_REG_ADDRESS_MODE;
-    TransmitRegAddr = reg_addr;
-    RXByteCtr = count;
-    TXByteCtr = 0;
-    ReceiveIndex = 0;
-    TransmitIndex = 0;
-
-    SLAVE_CS_OUT &= ~(SLAVE_CS_PIN);
-    SendUCB0Data(TransmitRegAddr);
-
-    __bis_SR_register(CPUOFF + GIE);              // Enter LPM0 w/ interrupts
-
-    SLAVE_CS_OUT |= SLAVE_CS_PIN;
-    return MasterMode;
+static void initSPI(void){
+    UCB0CTLW0 = UCSWRST;
+    // Mode 2: CPOL=1, CPHA=0; 8b, MSB, master, sync, SMCLK
+    UCB0CTLW0 |= UCCKPL | UCMSB | UCSYNC | UCMST | UCSSEL__SMCLK;
+    UCB0BRW = 0x20;                          // slow-ish SPI for easy capture
+    UCB0CTLW0 &= ~UCSWRST;
+    UCB0IE |= UCRXIE;                         // RX ISR runs state machine
 }
 
-//******************************************************************************
-// Device Initialization *******************************************************
-//******************************************************************************
+static void initADC(void){
+    // Route P1.7 to ADC (A7)
+    P1SEL1 |= BIT7;
+    P1SEL0 |= BIT7;
 
-void initSPI()
-{
-    //Clock Polarity: The inactive state is high
-    //MSB First, 8-bit, Master, 3-pin mode, Synchronous
-    UCB0CTLW0 = UCSWRST;                       // **Put state machine in reset**
-    UCB0CTLW0 |= UCCKPL | UCMSB | UCSYNC
-                | UCMST | UCSSEL__SMCLK;      // 3-pin, 8-bit SPI Slave
-    UCB0BRW = 0x20;
-    //UCB0MCTLW = 0;
-    UCB0CTLW0 &= ~UCSWRST;                     // **Initialize USCI state machine**
-    UCB0IE |= UCRXIE;                          // Enable USCI0 RX interrupt
+    // ADC12: repeat single-channel on A7, interrupt on MEM0
+    ADCCTL0 = 0;
+    ADCCTL0 |= ADCSHT_2 | ADCMSC | ADCON;     // 16 cycles S&H, multiple sample, ADC on
+    ADCCTL1 = 0;
+    ADCCTL1 |= ADCSHS_0 | ADCSHP | ADCDIV_0 | ADCSSEL_0 | ADCCONSEQ_2; // repeat single-channel
+    ADCCTL2 = 0;
+    ADCCTL2 |= ADCPDIV0 | ADCRES_2;           // 12-bit resolution
+    ADCMCTL0 = 0;
+    ADCMCTL0 |= ADCSREF_0 | ADCINCH_7;        // AVCC/AVSS, channel A7 (P1.7)
+    ADCIE    = ADCIE0;                         // MEM0 interrupt
+    ADCCTL0 |= ADCENC | ADCSC;                 // enable + start free-running
 }
 
 
-void initGPIO()
-{
-    //LEDs
-    COMMS_LED_DIR |= COMMS_LED_PIN;
-    COMMS_LED_OUT &= ~COMMS_LED_PIN;
+static void initGPIO(void){
+    PM5CTL0 &= ~LOCKLPM5;
 
-    BUTTON_LED_DIR |= BUTTON_LED_PIN;
-    BUTTON_LED_OUT &= ~BUTTON_LED_PIN;
+    // LEDs
+    LED_RED_DIR |= LED_RED_PIN;  LED_RED_OUT &= ~LED_RED_PIN;
+    LED_GRN_DIR |= LED_GRN_PIN;  LED_GRN_OUT &= ~LED_GRN_PIN;
 
-    // Configure SPI
+    // SPI pins (UCB0: P1.1 CLK, P1.2 SIMO, P1.3 SOMI)
     P1SEL0 |= BIT1 | BIT2 | BIT3;
 
+    // CS / RST
+    SLAVE_CS_DIR |= SLAVE_CS_PIN;  SLAVE_CS_OUT |= SLAVE_CS_PIN;
+    SLAVE_RST_DIR |= SLAVE_RST_PIN; SLAVE_RST_OUT |= SLAVE_RST_PIN;
 
-    SLAVE_RST_DIR |= SLAVE_RST_PIN;
-    SLAVE_RST_OUT |= SLAVE_RST_PIN;
+    // S1 = P4.1, pull-up, falling-edge IRQ
+    S1_DIR &= ~S1_PIN; S1_OUT |= S1_PIN; S1_REN |= S1_PIN;
+    S1_IES |= S1_PIN;  S1_IFG &= ~S1_PIN; S1_IE |= S1_PIN;
 
-    SLAVE_CS_DIR |= SLAVE_CS_PIN;
-    SLAVE_CS_OUT |= SLAVE_CS_PIN;
-
-    //Button to initiate transfer
-    BUTTON_DIR &= ~(BUTTON_PIN);            // button input
-    BUTTON_OUT |= BUTTON_PIN;               // button pull up
-    BUTTON_REN |= BUTTON_PIN;               // button pull up/down resistor enable
-    BUTTON_IES |= BUTTON_PIN;               // button Hi/lo edge
-    BUTTON_IFG &= ~BUTTON_PIN;              // button IFG cleared
-    BUTTON_IE  |= BUTTON_PIN;               // button interrupt enabled
-
-    // Disable the GPIO power-on default high-impedance mode to activate
-    // previously configured port settings
-    PM5CTL0 &= ~LOCKLPM5;
+    // S2 = P2.3, pull-up, falling-edge IRQ
+    S2_DIR &= ~S2_PIN; S2_OUT |= S2_PIN; S2_REN |= S2_PIN;
+    S2_IES |= S2_PIN;  S2_IFG &= ~S2_PIN; S2_IE |= S2_PIN;
 }
 
-void initClockTo16MHz()
-{
-    // Configure one FRAM waitstate as required by the device datasheet for MCLK
-    // operation beyond 8MHz _before_ configuring the clock system.
-    FRCTL0 = FRCTLPW | NWAITS_1;
+// ---------- Main ----------
+int main(void){
+    WDTCTL = WDTPW | WDTHOLD;
 
-    __bis_SR_register(SCG0);    // disable FLL
-    CSCTL3 |= SELREF__REFOCLK;  // Set REFO as FLL reference source
-    CSCTL0 = 0;                 // clear DCO and MOD registers
-    CSCTL1 &= ~(DCORSEL_7);     // Clear DCO frequency select bits first
-    CSCTL1 |= DCORSEL_5;        // Set DCO = 16MHz
-    CSCTL2 = FLLD_0 + 487;      // set to fDCOCLKDIV = (FLLN + 1)*(fFLLREFCLK/n)
-                                //                   = (487 + 1)*(32.768 kHz/1)
-                                //                   = 16 MHz
-
-    __delay_cycles(3);
-    __bic_SR_register(SCG0);                        // enable FLL
-    while(CSCTL7 & (FLLUNLOCK0 | FLLUNLOCK1));      // FLL locked
-}
-
-
-//******************************************************************************
-// Main ************************************************************************
-// Send and receive three messages containing the example commands *************
-//******************************************************************************
-
-
-int main(void) {
-    WDTCTL = WDTPW | WDTHOLD;   // Stop watchdog timer
-
-    initClockTo16MHz();
+    initClock16MHz();
     initGPIO();
     initSPI();
+    initADC();   // start free-running conversions on A2 (P1.2)
 
-    SLAVE_RST_OUT &= ~SLAVE_RST_PIN;        // Now with SPI signals initialized,
-    __delay_cycles(100000);
-    SLAVE_RST_OUT |= SLAVE_RST_PIN;         // reset slave
-    __delay_cycles(100000);                 // Wait for slave to initialize
+    // optional: reset pulse to any external SPI slave
+    SLAVE_RST_OUT &= ~SLAVE_RST_PIN; __delay_cycles(100000);
+    SLAVE_RST_OUT |=  SLAVE_RST_PIN; __delay_cycles(100000);
 
-    COMMS_LED_OUT |= COMMS_LED_PIN;
-    __bis_SR_register(LPM0_bits + GIE);       // CPU off, enable interrupts
-    SPI_Master_ReadReg(CMD_TYPE_2_SLAVE, TYPE_2_LENGTH);
-    CopyArray(ReceiveBuffer, SlaveType2, TYPE_2_LENGTH);
+    for(;;){
+        __bis_SR_register(LPM0_bits | GIE);        // sleep until any button
 
-    SPI_Master_ReadReg(CMD_TYPE_1_SLAVE, TYPE_1_LENGTH);
-    CopyArray(ReceiveBuffer, SlaveType1, TYPE_1_LENGTH);
-
-    SPI_Master_ReadReg(CMD_TYPE_0_SLAVE, TYPE_0_LENGTH);
-    CopyArray(ReceiveBuffer, SlaveType0, TYPE_0_LENGTH);
-
-    SPI_Master_WriteReg(CMD_TYPE_2_MASTER, MasterType2, TYPE_2_LENGTH);
-    SPI_Master_WriteReg(CMD_TYPE_1_MASTER, MasterType1, TYPE_1_LENGTH);
-    SPI_Master_WriteReg(CMD_TYPE_0_MASTER, MasterType0, TYPE_0_LENGTH);
-    __bis_SR_register(LPM0_bits + GIE);
-    __no_operation();
-
-    return 0;
+        if (pending_action == ACT_S1_HELLO){
+            (void)SPI_Master_WriteReg(0xA5, (uint8_t*)HelloMsg, HELLO_LEN);
+            __delay_cycles(160000);                // ~10 ms debounce
+            while (!(S1_IN & S1_PIN)) { }          // wait release (active-low)
+            S1_IFG &= ~S1_PIN; S1_IE |= S1_PIN;    // re-enable S1
+        } else if (pending_action == ACT_S2_SENDADC){
+            uint8_t msg_len = build_adc_msg_dec(adc_latest, ADCMsg);
+            (void)SPI_Master_WriteReg(0xB6, (uint8_t*)ADCMsg, msg_len);
+            __delay_cycles(160000);
+            while (!(S2_IN & S2_PIN)) { }
+            S2_IFG &= ~S2_PIN; S2_IE |= S2_PIN;
+        }
+        pending_action = ACT_NONE;
+    }
 }
 
-
-//******************************************************************************
-// SPI Interrupt ***************************************************************
-//******************************************************************************
-
+// ---------- ISRs ----------
+// UCB0 SPI ISR
 #if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
 #pragma vector=USCI_B0_VECTOR
-__interrupt void USCI_B0_ISR(void)
-#elif defined(__GNUC__)
-void __attribute__ ((interrupt(USCI_B0_VECTOR))) USCI_B0_ISR (void)
-#else
-#error Compiler not supported!
+__interrupt
 #endif
-{
-    uint8_t ucb0_rx_val = 0;
-    switch(__even_in_range(UCB0IV, USCI_SPI_UCTXIFG))
-    {
-        case USCI_NONE: break;
+void USCI_B0_ISR(void){
+    uint8_t rx;
+    switch(__even_in_range(UCB0IV, USCI_SPI_UCTXIFG)){
         case USCI_SPI_UCRXIFG:
-            ucb0_rx_val = UCB0RXBUF;
-            UCB0IFG &= ~UCRXIFG;
-            switch (MasterMode)
-            {
+            rx = UCB0RXBUF; UCB0IFG &= ~UCRXIFG;
+            switch (MasterMode){
                 case TX_REG_ADDRESS_MODE:
-                    if (RXByteCtr)
-                    {
-                        MasterMode = RX_DATA_MODE;   // Need to start receiving now
-                        //Send Dummy To Start
-                        __delay_cycles(2000000);
-                        SendUCB0Data(DUMMY);
-                    }
-                    else
-                    {
-                        MasterMode = TX_DATA_MODE;        // Continue to transmision with the data in Transmit Buffer
-                        //Send First
-                        SendUCB0Data(TransmitBuffer[TransmitIndex++]);
-                        TXByteCtr--;
-                    }
+                    if (RXByteCtr){ MasterMode = RX_DATA_MODE; SendUCB0Data(DUMMY); }
+                    else { MasterMode = TX_DATA_MODE; SendUCB0Data(TransmitBuffer[TransmitIndex++]); TXByteCtr--; }
                     break;
-
                 case TX_DATA_MODE:
-                    if (TXByteCtr)
-                    {
-                      SendUCB0Data(TransmitBuffer[TransmitIndex++]);
-                      TXByteCtr--;
-                    }
-                    else
-                    {
-                      //Done with transmission
-                      MasterMode = IDLE_MODE;
-                      __bic_SR_register_on_exit(CPUOFF);      // Exit LPM0
-                    }
+                    if (TXByteCtr){ SendUCB0Data(TransmitBuffer[TransmitIndex++]); TXByteCtr--; }
+                    else { MasterMode = IDLE_MODE; __bic_SR_register_on_exit(CPUOFF); }
                     break;
-
                 case RX_DATA_MODE:
-                    if (RXByteCtr)
-                    {
-                        ReceiveBuffer[ReceiveIndex++] = ucb0_rx_val;
-                        //Transmit a dummy
-                        RXByteCtr--;
-                    }
-                    if (RXByteCtr == 0)
-                    {
-                        MasterMode = IDLE_MODE;
-                        __bic_SR_register_on_exit(CPUOFF);      // Exit LPM0
-                    }
-                    else
-                    {
-                        SendUCB0Data(DUMMY);
-                    }
+                    if (RXByteCtr){ ReceiveBuffer[ReceiveIndex++] = rx; RXByteCtr--; }
+                    if (RXByteCtr == 0){ MasterMode = IDLE_MODE; __bic_SR_register_on_exit(CPUOFF); }
+                    else { SendUCB0Data(DUMMY); }
                     break;
-
-                default:
-                    __no_operation();
-                    break;
+                default: break;
             }
-            __delay_cycles(1000);
-            break;
-        case USCI_SPI_UCTXIFG:
             break;
         default: break;
     }
 }
 
-
-//******************************************************************************
-// PORT1 Interrupt *************************************************************
-// Interrupt occurs on button press and initiates the SPI data transfer ********
-//******************************************************************************
-
+// S1: P4.1 — toggle RED LED and wake CPU
 #if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
-#pragma vector=BUTTON_VECTOR
-__interrupt void Button_ISR(void)
-#elif defined(__GNUC__)
-void __attribute__ ((interrupt(BUTTON_VECTOR))) Button_ISR (void)
-#else
-#error Compiler not supported!
+#pragma vector=PORT4_VECTOR
+__interrupt
 #endif
-{
-    BUTTON_LED_OUT |= BUTTON_LED_PIN;
-    BUTTON_IFG &= ~BUTTON_PIN;                  // button IFG cleared
-    BUTTON_IE &= ~BUTTON_PIN;
-    //Initiate
-    __bic_SR_register_on_exit(LPM0_bits);       // Exit LPM0
+void PORT4_ISR(void){
+    if (S1_IFG & S1_PIN){
+        LED_RED_OUT ^= LED_RED_PIN;     // red LED
+        S1_IE  &= ~S1_PIN;              // debounce: disable until handled
+        S1_IFG &= ~S1_PIN;
+        pending_action = ACT_S1_HELLO;
+        __bic_SR_register_on_exit(LPM0_bits);
+    }
 }
+
+// S2: P2.3 — toggle GREEN LED and wake CPU (send ADC)
+#if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
+#pragma vector=PORT2_VECTOR
+__interrupt
+#endif
+void PORT2_ISR(void){
+    if (S2_IFG & S2_PIN){
+        LED_GRN_OUT ^= LED_GRN_PIN;     // green LED
+        S2_IE  &= ~S2_PIN;              // debounce
+        S2_IFG &= ~S2_PIN;
+        pending_action = ACT_S2_SENDADC;
+        __bic_SR_register_on_exit(LPM0_bits);
+    }
+}
+
+// ADC ISR – continuously updates adc_latest
+#if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
+#pragma vector=ADC_VECTOR
+__interrupt
+#endif
+void ADC_ISR(void){
+    uint16_t iv = ADCIV;                 // read/clear highest pending ADC IFG
+    if (iv == ADCIV_ADCIFG) {            // MEM0 conversion complete
+        adc_latest = ADCMEM0;            // latest sample from A7
+    }
+}
+
+
